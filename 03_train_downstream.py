@@ -1052,6 +1052,32 @@ def train(args: argparse.Namespace) -> None:
                 optimizer.zero_grad(set_to_none=True)
 
             train_loss = running_loss / max(1, running_steps)
+            payload = {
+                "model": model.state_dict(),
+                "optimizer": optimizer.state_dict(),
+                "epoch": epoch,
+                "best_f1": best_f1,
+                "best_loss": best_loss,
+                "model_config": model_config,
+                "data_config": data_config,
+                "config": vars(args),
+            }
+            torch.save(payload, out_dir / "last.pt")
+
+            should_validate = (
+                (epoch + 1) % args.val_every == 0
+                or epoch == args.epochs - 1
+            )
+            if not should_validate:
+                print(
+                    f"[epoch {epoch + 1}/{args.epochs}] "
+                    f"train_loss={train_loss:.5f} "
+                    f"validation skipped (every {args.val_every} epochs) "
+                    f"lr={lr_decoder:.2e} time={time.time() - epoch_started:.1f}s",
+                    flush=True,
+                )
+                continue
+
             val_metrics, _ = evaluate(
                 model,
                 val_loader,
@@ -1081,18 +1107,6 @@ def train(args: argparse.Namespace) -> None:
             writer.writerow(row)
             handle.flush()
             history.append(row)
-
-            payload = {
-                "model": model.state_dict(),
-                "optimizer": optimizer.state_dict(),
-                "epoch": epoch,
-                "best_f1": best_f1,
-                "best_loss": best_loss,
-                "model_config": model_config,
-                "data_config": data_config,
-                "config": vars(args),
-            }
-            torch.save(payload, out_dir / "last.pt")
 
             improved = (
                 val_sample["f1"] > best_f1
@@ -1275,6 +1289,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--threshold", type=float, default=0.5)
     parser.add_argument("--patience", type=int, default=10)
+    parser.add_argument(
+        "--val-every",
+        type=int,
+        default=1,
+        help="evaluate validation every N epochs (final epoch is always evaluated)",
+    )
 
     parser.add_argument("--amp", choices=("auto", "on", "off"), default="auto")
     parser.add_argument("--device", choices=("auto", "cuda", "cpu"), default="auto")
@@ -1304,6 +1324,10 @@ def main() -> None:
         raise SystemExit("--max-steps and --max-eval-steps must be non-negative")
     if args.num_visuals < 0:
         raise SystemExit("--num-visuals must be non-negative")
+    if args.val_every < 1:
+        raise SystemExit("--val-every must be at least 1")
+    if args.patience < 0:
+        raise SystemExit("--patience must be non-negative")
     train(args)
 
 

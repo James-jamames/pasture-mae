@@ -23,7 +23,9 @@ never be uploaded.**
   IBGE boundary check agreed to within 50 m. 21 points are NoData at the label
   pixel in every band/date and are dropped for downstream training → 1,688
   samples (437 pasture / 1,251 non-pasture).
-- `output/` — generated results (gitignored).
+- `output/` — per-run artifacts (gitignored).
+- `experiments/` — aggregate `summary.json`, `results.csv`, `summary.md`,
+  `pretrain.json`, and figures (tracked).
 
 All scripts live in the repository root.
 
@@ -112,6 +114,13 @@ uv run python 01_generate_chips.py downstream
   LoRA adapts the encoder `Conv3d` layers and a new annual decoder is trained
   from scratch. Splits are by tile (20% test, 70/30 train/val) and outputs go to
   `output/downstream/`, including five annual test-chip segmentation images.
+- Full experiment suite:
+  `uv run python 04_run_experiments.py --pretrain --mae-epochs 20 --max-minutes 120`.
+  Stage 0 runs the full 26,404-chip MAE (resumable from `output/mae/last.pt`);
+  stage 1 runs 10 downstream variants at 10 epochs × 200 steps with validation
+  every 2 epochs. Incomplete downstream runs restart from scratch; completed
+  runs are skipped. Aggregate metrics/confusion matrices/figures go to
+  `experiments/`.
 - This machine has **no GPU** (16 CPU cores, 14 GB RAM). Keep training code
   device-agnostic and auto-select CUDA when available.
 - No tests, linter, formatter, or CI are configured. Do not claim a
@@ -120,9 +129,8 @@ uv run python 01_generate_chips.py downstream
 ## Current state
 
 - `README.md` documents the data, samples, chip format, and method.
-- `00_download_data.py`, `01_generate_chips.py`, `02_train_mae.py`, and
-  `03_train_downstream.py` are the current entrypoints. The MAE and downstream
-  scripts are smoke-tested on CPU; full pretraining/fine-tuning and evaluation
-  results are still pending.
-- The git repo has no commits and nothing tracked yet, so there is no baseline
-  to diff against and no prior conventions to preserve.
+- `00_download_data.py`, `01_generate_chips.py`, `02_train_mae.py`,
+  `03_train_downstream.py`, and `04_run_experiments.py` are the current
+  entrypoints. All are smoke-tested on CPU; full pretraining, the 10-run suite,
+  and evaluation results are still pending.
+- The repository has an initial baseline commit; commit new work coherently.

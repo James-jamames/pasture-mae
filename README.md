@@ -281,6 +281,48 @@ Outputs under `output/downstream/`:
 - `test_predictions.csv` — sample-level test probabilities.
 - `visuals/*.png` — five annual test segmentations.
 
+## Hyperparameter experiments
+
+`04_run_experiments.py` orchestrates the professor's comparison:
+
+- **Stage 0:** full-size MAE pretraining on all 26,404 chips for 20 epochs.
+  If interrupted, it resumes from `output/mae/last.pt`.
+- **Stage 1:** 10 downstream runs with the same encoder and tile split,
+  10 epochs × 200 steps/epoch, validation every 2 epochs, full test.
+- Incomplete downstream runs restart from the beginning; completed runs are
+  skipped. `--max-minutes` limits the downstream suite; the full MAE is
+  resumable and not time-capped.
+
+| Axis | Variants |
+|---|---|
+| initialization | default, Xavier, Kaiming |
+| learning rate | 1e-3, 1e-4 |
+| LR schedule | cosine, step |
+| optimizer | AdamW, Adam, RMSProp |
+| momentum | 0.9, 0.99 |
+| regularization | weight decay 0.01/0.1, dropout 0.2 |
+
+```bash
+# smoke test using the current encoder (no full pretraining)
+uv run python 04_run_experiments.py --smoke --skip-pretrain \
+  --encoder output/mae_cpu/encoder.pt \
+  --device cpu --amp off --num-workers 0
+
+# cloud run
+uv run python 04_run_experiments.py \
+  --pretrain --mae-epochs 20 --max-minutes 120
+```
+
+Heavy per-run artifacts go to `output/experiments/<run>/` (gitignored).
+Small report artifacts go to `experiments/`:
+
+- `summary.json` — every run's config, history, validation/test metrics, and
+  **confusion matrices**.
+- `results.csv` and `summary.md` — comparison tables, best run, and axes.
+- `pretrain.json` — full MAE metrics.
+- `figures/` — pretraining curves, test-F1 ranking, validation curves, axis
+  effects, best confusion matrix, and the best run's five test segmentations.
+
 ## Repository layout
 
 ```text
@@ -288,6 +330,7 @@ Outputs under `output/downstream/`:
 01_generate_chips.py                          # MAE + downstream chip generation
 02_train_mae.py                               # two-stream MAE pretraining
 03_train_downstream.py                        # LoRA fine-tuning + annual segmentation
+04_run_experiments.py                         # full pretrain + hyperparameter suite
 .env.example                                  # credential template (copy to .env)
 data/                                         # gitignored, never committed
   tiles/                                      # Landsat ARD tiles (~12 GB)
@@ -296,7 +339,8 @@ data/                                         # gitignored, never committed
     downstream/                               # point-supervised shards + index/stats
   goias_tiles.txt                             # 46 tile IDs covering Goiás
   goias_pontos_validacao_pastagem_mapbiomas_col6.csv
-output/                                       # experiment results (gitignored)
+output/                                       # per-run artifacts (gitignored)
+experiments/                                  # aggregate metrics/figures (tracked)
 main.py                                       # placeholder entrypoint
 AGENTS.md                                     # notes for AI coding sessions
 pyproject.toml                                # uv / Python 3.12 project
@@ -304,7 +348,8 @@ pyproject.toml                                # uv / Python 3.12 project
 
 All scripts live in the repository root. The entire `data/` directory is
 gitignored and is never uploaded. Generated `output/` artifacts (metrics,
-checkpoints, figures) are also gitignored.
+checkpoints, figures) are also gitignored; aggregate experiment results in
+`experiments/` are tracked.
 
 ## Setup
 
@@ -320,6 +365,7 @@ uv run python 00_download_data.py
 uv run python 01_generate_chips.py --help
 uv run python 02_train_mae.py --help
 uv run python 03_train_downstream.py --help
+uv run python 04_run_experiments.py --help
 uv run python main.py
 ```
 
@@ -332,8 +378,9 @@ uv run python main.py
 - [x] Generate pretraining and downstream chips.
 - [x] Implement the two-stream MAE training script (CPU smoke-tested).
 - [x] Implement the LoRA downstream fine-tuning script (CPU smoke-tested).
-- [ ] Run the full MAE pretraining.
-- [ ] Run the full downstream fine-tuning.
+- [x] Implement the full pretrain + hyperparameter experiment runner (CPU smoke-tested).
+- [ ] Run the full-size MAE pretraining (20 epochs).
+- [ ] Run the 10 downstream experiments on the cloud.
 - [ ] Evaluate against MapBiomas Collection 6 and run the training experiments.
 
 ## Data sources

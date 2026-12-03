@@ -797,9 +797,36 @@ def train(args: argparse.Namespace) -> None:
         "val_psnr",
     ] + [f"rmse_{band}" for band in BANDS]
     history: list[dict[str, Any]] = []
-    with open(csv_path, "w", newline="", encoding="utf-8") as handle:
+    csv_exists = csv_path.is_file()
+    if args.resume:
+        metrics_path = out_dir / "metrics.json"
+        if metrics_path.is_file():
+            try:
+                history = list(
+                    json.loads(metrics_path.read_text(encoding="utf-8")).get(
+                        "history", []
+                    )
+                )
+            except (OSError, json.JSONDecodeError):
+                history = []
+        if not history and csv_exists:
+            with open(csv_path, newline="", encoding="utf-8") as previous:
+                for row in csv.DictReader(previous):
+                    parsed: dict[str, Any] = {}
+                    for key, value in row.items():
+                        try:
+                            parsed[key] = float(value)
+                        except (TypeError, ValueError):
+                            parsed[key] = value
+                    history.append(parsed)
+
+    append = args.resume and csv_exists
+    with open(
+        csv_path, "a" if append else "w", newline="", encoding="utf-8"
+    ) as handle:
         writer = csv.DictWriter(handle, fieldnames=fields, lineterminator="\n")
-        writer.writeheader()
+        if not append:
+            writer.writeheader()
 
         for epoch in range(start_epoch, args.epochs):
             epoch_started = time.time()
@@ -1015,14 +1042,6 @@ def train(args: argparse.Namespace) -> None:
     print(f"[done] final model: {final_model_path}")
     print(f"[done] encoder: {encoder_path}")
 
-    visual_paths = generate_visuals(
-        model, dataset, selected, records, args, device, mean01, std01, visuals_dir
-    )
-    if visual_paths:
-        print("[visual] saved:")
-        for path in visual_paths:
-            print(f"  {path}")
-
     metrics = {
         "config": vars(args),
         "model_config": model_config,
@@ -1036,7 +1055,7 @@ def train(args: argparse.Namespace) -> None:
         "best_val_loss": best_val,
         "final": final,
         "history": history,
-        "visuals": [str(path) for path in visual_paths],
+        "visuals": [],
         "checkpoints": {
             "final_model": str(final_model_path),
             "encoder": str(encoder_path),
@@ -1045,10 +1064,37 @@ def train(args: argparse.Namespace) -> None:
         },
         "peak_memory_gb": peak_memory_gb(device),
     }
-    (out_dir / "metrics.json").write_text(
+    metrics_path = out_dir / "metrics.json"
+    metrics_path.write_text(
         json.dumps(metrics, indent=2) + "\n", encoding="utf-8"
     )
-    print(f"[done] metrics: {out_dir / 'metrics.json'}")
+    print(f"[done] metrics (before visuals): {metrics_path}")
+
+    visual_paths: list[Path] = []
+    try:
+        visual_paths = generate_visuals(
+            model,
+            dataset,
+            selected,
+            records,
+            args,
+            device,
+            mean01,
+            std01,
+            visuals_dir,
+        )
+    except Exception as exc:  # keep metrics/model if only visuals fail
+        print(f"[warn] visual generation failed: {exc}")
+
+    if visual_paths:
+        print("[visual] saved:")
+        for path in visual_paths:
+            print(f"  {path}")
+    metrics["visuals"] = [str(path) for path in visual_paths]
+    metrics_path.write_text(
+        json.dumps(metrics, indent=2) + "\n", encoding="utf-8"
+    )
+    print(f"[done] metrics: {metrics_path}")
     print(f"[done] peak memory: {metrics['peak_memory_gb']:.2f} GB")
 
 
