@@ -1,0 +1,24 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# Virtual environments
+.venv
+
+# Secrets (keep the example template tracked)
+.env
+.env.*
+!.env.example
+
+# Data (tiles, points, and generated chips) must never be committed
+data/
+
+# Generated training outputs (metrics, checkpoints, figures)
+output/
+
+# Temporary shard writes
+*.npy.tmp
