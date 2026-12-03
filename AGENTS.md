@@ -51,11 +51,11 @@ in `.env.example`) and must never be committed.
   differences, and their features are fused before a 3D convolutional decoder.
   Uses 16×16 patch tokens, learnable mask tokens, and random spatiotemporal
   masking.
-- Fine-tune for segmentation with **point supervision**: the pretrained encoder
-  is adapted with LoRA on its `Conv3d` layers, and a new annual decoder predicts
-  the whole chip while the loss uses only the single labeled pixel. Four chips
-  are generated per sample with the labeled pixel at a random position. Splits
-  are by tile so all chips of a tile stay together.
+- Train for segmentation with **point supervision**: the pretrained encoder is
+  frozen and a new annual decoder predicts the whole chip while the loss uses
+  only the single labeled pixel. Four chips are generated per sample with the
+  labeled pixel at a random position. Splits are by tile so all chips of a tile
+  stay together.
 - Final evaluation compares point predictions with MapBiomas Collection 6
   labels.
 
@@ -109,11 +109,12 @@ uv run python 01_generate_chips.py downstream
   `--seed`. Auto-selects CUDA or CPU and writes metrics, checkpoints, and five
   visuals to `output/mae/`. Exports `final_model.pt` (full model plus
   `model_config`/`data_config`) and `encoder.pt` for downstream fine-tuning.
-- Downstream fine-tuning:
+- Downstream segmentation:
   `uv run python 03_train_downstream.py --encoder output/mae/encoder.pt`.
-  LoRA adapts the encoder `Conv3d` layers and a new annual decoder is trained
-  from scratch. Splits are by tile (20% test, 70/30 train/val) and outputs go to
-  `output/downstream/`, including five annual test-chip segmentation images.
+  The pretrained encoder is frozen (eval mode) and a new annual decoder is
+  trained from scratch. Splits are by tile (20% test, 70/30 train/val) and
+  outputs go to `output/downstream/`, including five annual test-chip
+  segmentation images.
 - Full experiment suite:
   `uv run python 04_run_experiments.py --pretrain --mae-epochs 20 --max-minutes 120`.
   Stage 0 runs the full 26,404-chip MAE (resumable from `output/mae/last.pt`);

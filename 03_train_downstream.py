@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Downstream point-supervised pasture segmentation.
 
-The pretrained two-stream MAE encoder is adapted with LoRA on every Conv3d,
-and a new strong 3D convolutional decoder predicts an annual pasture map.  Only
-the known sample pixel is supervised, so the loss is BCE at that pixel.
+The pretrained two-stream MAE encoder is frozen, and a new strong 3D
+convolutional decoder predicts an annual pasture map.  Only the known sample
+pixel is supervised, so the loss is BCE at that pixel.
 
 Tiles are never split across train/validation/test; all four chips of a sample
 stay together.  At the end, five held-out test chips are rendered as annual
@@ -189,52 +189,6 @@ class TwoStreamEncoder(nn.Module):
         spatial = self.spatial_encoder(spatial)
         temporal = self.temporal_encoder(temporal)
         return self.fusion(torch.cat((spatial, temporal), dim=1))
-
-
-class LoRAConv3d(nn.Module):
-    """Low-rank adaptation of a frozen Conv3d kernel."""
-
-    def __init__(self, conv: nn.Conv3d, rank: int, alpha: float) -> None:
-        super().__init__()
-        if conv.groups != 1:
-            raise ValueError("LoRAConv3d only supports groups=1")
-        self.conv = conv
-        for parameter in self.conv.parameters():
-            parameter.requires_grad = False
-        out_channels = conv.weight.shape[0]
-        kernel = conv.weight.shape[2] * conv.weight.shape[3] * conv.weight.shape[4]
-        in_total = conv.weight.shape[1] * kernel
-        self.rank = rank
-        self.alpha = alpha
-        self.scale = alpha / rank
-        self.A = nn.Parameter(torch.empty(rank, in_total))
-        self.B = nn.Parameter(torch.zeros(out_channels, rank))
-        nn.init.kaiming_uniform_(self.A, a=math.sqrt(5))
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        delta = (self.B @ self.A).view_as(self.conv.weight) * self.scale
-        weight = self.conv.weight + delta
-        return F.conv3d(
-            x,
-            weight,
-            self.conv.bias,
-            self.conv.stride,
-            self.conv.padding,
-            self.conv.dilation,
-            self.conv.groups,
-        )
-
-
-def apply_lora(module: nn.Module, rank: int, alpha: float) -> None:
-    if rank <= 0:
-        return
-    for name, child in list(module.named_children()):
-        if isinstance(child, LoRAConv3d):
-            continue
-        if isinstance(child, nn.Conv3d):
-            setattr(module, name, LoRAConv3d(child, rank, alpha))
-        else:
-            apply_lora(child, rank, alpha)
 
 
 class AnnualDecoder(nn.Module):
@@ -837,10 +791,10 @@ def train(args: argparse.Namespace) -> None:
     if train_tiles & val_tiles or train_tiles & test_tiles or val_tiles & test_tiles:
         raise RuntimeError("tile leakage between splits")
 
-    # Freeze the base encoder, then attach LoRA adapters.
+    # Freeze the pretrained encoder; only the new decoder is trained.
     for parameter in encoder.parameters():
         parameter.requires_grad = False
-    apply_lora(encoder, args.lora_rank, args.lora_alpha)
+    encoder.eval()
     decoder = AnnualDecoder(
         dim=model_config["dim"],
         patch=model_config["patch_size"],
@@ -850,16 +804,12 @@ def train(args: argparse.Namespace) -> None:
     init_decoder_weights(decoder, args.init)
     model = DownstreamModel(encoder, decoder).to(device)
 
-    lora_parameters = [
-        parameter for parameter in encoder.parameters() if parameter.requires_grad
-    ]
     decoder_parameters = list(decoder.parameters())
-    trainable = sum(p.numel() for p in lora_parameters + decoder_parameters)
+    trainable = sum(p.numel() for p in decoder_parameters)
     total_parameters = sum(p.numel() for p in model.parameters())
     print(
-        f"[model] trainable={trainable:,} / total={total_parameters:,} "
-        f"(LoRA rank={args.lora_rank}, alpha={args.lora_alpha}, "
-        f"decoder depth={args.decoder_depth})"
+        f"[model] frozen encoder; trainable={trainable:,} / "
+        f"total={total_parameters:,} (decoder depth={args.decoder_depth})"
     )
 
     mean01 = np.asarray(data_config["band_mean"], dtype=np.float32)
@@ -899,14 +849,9 @@ def train(args: argparse.Namespace) -> None:
         test_dataset, shuffle=False, worker_init_fn=worker_init, **loader_kwargs
     )
 
-    optimizer_groups: list[dict[str, Any]] = []
-    if lora_parameters:
-        optimizer_groups.append(
-            {"params": lora_parameters, "lr": args.lora_lr, "base_lr": args.lora_lr}
-        )
-    optimizer_groups.append(
+    optimizer_groups = [
         {"params": decoder_parameters, "lr": args.lr, "base_lr": args.lr}
-    )
+    ]
     if args.optimizer == "adamw":
         optimizer = torch.optim.AdamW(
             optimizer_groups, weight_decay=args.weight_decay
@@ -967,7 +912,6 @@ def train(args: argparse.Namespace) -> None:
     fields = [
         "epoch",
         "lr_decoder",
-        "lr_lora",
         "train_loss",
         "val_loss",
         "val_chip_accuracy",
@@ -992,9 +936,9 @@ def train(args: argparse.Namespace) -> None:
             for group in optimizer.param_groups:
                 group["lr"] = group["base_lr"] * factor
             lr_decoder = args.lr * factor
-            lr_lora = args.lora_lr * factor if lora_parameters else 0.0
 
             model.train()
+            model.encoder.eval()
             running_loss = 0.0
             running_steps = 0
             micro = 0
@@ -1091,7 +1035,6 @@ def train(args: argparse.Namespace) -> None:
             row = {
                 "epoch": epoch + 1,
                 "lr_decoder": lr_decoder,
-                "lr_lora": lr_lora,
                 "train_loss": train_loss,
                 "val_loss": val_metrics["loss"],
                 "val_chip_accuracy": val_chip["accuracy"],
@@ -1247,7 +1190,7 @@ def train(args: argparse.Namespace) -> None:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Point-supervised downstream pasture segmentation with LoRA."
+        description="Point-supervised downstream pasture segmentation with a frozen encoder."
     )
     parser.add_argument("--encoder", default="output/mae/encoder.pt")
     parser.add_argument("--data-dir", default="data/chips/downstream")
@@ -1260,7 +1203,6 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--threads", type=int, default=0)
 
     parser.add_argument("--lr", type=float, default=1e-3)
-    parser.add_argument("--lora-lr", type=float, default=1e-3)
     parser.add_argument("--weight-decay", type=float, default=0.01)
     parser.add_argument(
         "--optimizer", choices=("adamw", "adam", "rmsprop"), default="adamw"
@@ -1273,8 +1215,6 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--step-size", type=int, default=10)
     parser.add_argument("--grad-clip", type=float, default=1.0)
 
-    parser.add_argument("--lora-rank", type=int, default=8)
-    parser.add_argument("--lora-alpha", type=float, default=16.0)
     parser.add_argument("--decoder-depth", type=int, default=4)
     parser.add_argument("--dropout", type=float, default=0.0)
     parser.add_argument(
@@ -1314,8 +1254,6 @@ def main() -> None:
         raise SystemExit("--batch-size and --grad-accum must be positive")
     if args.num_workers < 0:
         raise SystemExit("--num-workers must be non-negative")
-    if args.lora_rank < 0 or args.lora_alpha <= 0:
-        raise SystemExit("--lora-rank must be >= 0 and --lora-alpha > 0")
     if args.decoder_depth < 1:
         raise SystemExit("--decoder-depth must be positive")
     if not 0.0 <= args.threshold <= 1.0:

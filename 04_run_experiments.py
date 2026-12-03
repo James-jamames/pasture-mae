@@ -4,7 +4,7 @@
 Stages
 ------
 1. Pretrain a full-size two-stream MAE once (20 epochs by default, resumable).
-2. Run ten downstream LoRA/decoder configurations (10 epochs x 200 steps each).
+2. Run ten downstream decoder configurations (10 epochs x 200 steps each).
 3. Aggregate metrics, confusion matrices, figures, and a Markdown summary.
 
 Interruption behaviour
@@ -58,7 +58,7 @@ RUNS: list[dict[str, Any]] = [
     {"name": "baseline", "args": []},
     {"name": "init_xavier", "args": ["--init", "xavier"]},
     {"name": "init_kaiming", "args": ["--init", "kaiming"]},
-    {"name": "lr_1e-4", "args": ["--lr", "1e-4", "--lora-lr", "1e-4"]},
+    {"name": "lr_1e-4", "args": ["--lr", "1e-4"]},
     {"name": "sched_step", "args": ["--scheduler", "step"]},
     {"name": "opt_adam", "args": ["--optimizer", "adam"]},
     {"name": "opt_rmsprop", "args": ["--optimizer", "rmsprop", "--momentum", "0.9"]},
@@ -566,7 +566,6 @@ def write_results_csv(summary: dict[str, Any], path: Path) -> None:
         "run",
         "init",
         "lr",
-        "lora_lr",
         "scheduler",
         "optimizer",
         "momentum",
@@ -589,7 +588,6 @@ def write_results_csv(summary: dict[str, Any], path: Path) -> None:
             "run": name,
             "init": config.get("init"),
             "lr": config.get("lr"),
-            "lora_lr": config.get("lora_lr"),
             "scheduler": config.get("scheduler"),
             "optimizer": config.get("optimizer"),
             "momentum": config.get("momentum"),

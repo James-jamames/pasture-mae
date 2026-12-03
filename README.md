@@ -132,13 +132,12 @@ only on masked valid pixels.
 
 ### 2. Point-supervised fine-tuning
 
-The pretrained two-stream encoder is adapted with **LoRA on its Conv3d
-layers**, while a new, comparably deep annual decoder is trained from scratch.
-The decoder predicts one annual 224×224 pasture map per chip by averaging the
-six date logits. Unlike standard semantic segmentation training, no
-segmentation masks are used. Each downstream chip carries the label of exactly
-one pixel, and the loss is computed **only at that pixel**; predictions at all
-other locations are ignored.
+The pretrained two-stream encoder is **frozen**, and a new, comparably deep
+annual decoder is trained from scratch. The decoder predicts one annual
+224×224 pasture map per chip by averaging the six date logits. Unlike standard
+semantic segmentation training, no segmentation masks are used. Each downstream
+chip carries the label of exactly one pixel, and the loss is computed **only at
+that pixel**; predictions at all other locations are ignored.
 
 Because the labeled pixel appears at random positions across the four chips of
 a sample, the model must learn to classify the pixel from its local
@@ -250,8 +249,8 @@ CPU smoke run used ~1.1 GB.
 
 ## Downstream fine-tuning
 
-`03_train_downstream.py` adapts the pretrained encoder with LoRA and trains a
-new annual decoder:
+`03_train_downstream.py` trains a new annual decoder while keeping the
+pretrained encoder frozen:
 
 ```bash
 uv run python 03_train_downstream.py \
@@ -262,8 +261,8 @@ uv run python 03_train_downstream.py \
 - **Tile-level split:** 20% test, then 70/30 train/validation from the rest.
   Every chip of a tile stays in one split; seed 42 gives
   940 train / 410 validation / 338 test samples.
-- **LoRA:** rank 8, alpha 16 on every encoder `Conv3d`; the base encoder is
-  frozen. `--lora-rank 0` freezes it completely.
+- **Frozen encoder:** every pretrained parameter has `requires_grad=False` and
+  the encoder stays in eval mode; only the decoder is optimized.
 - **New decoder:** a 4-block 3D CNN at the encoder width, producing one annual
   2020 pasture map per chip.
 - **Loss:** BCE only at the labelled point; automatic positive-class weighting.
@@ -276,7 +275,7 @@ Outputs under `output/downstream/`:
 
 - `metrics.csv` and `metrics.json` — training history plus validation/test
   metrics.
-- `best.pt` and `final_model.pt` — best/final LoRA + decoder checkpoints.
+- `best.pt` and `final_model.pt` — best/final downstream checkpoints.
 - `split.json` — tile lists and split counts.
 - `test_predictions.csv` — sample-level test probabilities.
 - `visuals/*.png` — five annual test segmentations.
@@ -329,7 +328,7 @@ Small report artifacts go to `experiments/`:
 00_download_data.py                           # download tiles + Goiás points
 01_generate_chips.py                          # MAE + downstream chip generation
 02_train_mae.py                               # two-stream MAE pretraining
-03_train_downstream.py                        # LoRA fine-tuning + annual segmentation
+03_train_downstream.py                        # frozen encoder + annual decoder
 04_run_experiments.py                         # full pretrain + hyperparameter suite
 .env.example                                  # credential template (copy to .env)
 data/                                         # gitignored, never committed
@@ -377,7 +376,7 @@ uv run python main.py
 - [x] Document data, samples, and method in this README.
 - [x] Generate pretraining and downstream chips.
 - [x] Implement the two-stream MAE training script (CPU smoke-tested).
-- [x] Implement the LoRA downstream fine-tuning script (CPU smoke-tested).
+- [x] Implement the frozen-encoder downstream script (CPU smoke-tested).
 - [x] Implement the full pretrain + hyperparameter experiment runner (CPU smoke-tested).
 - [ ] Run the full-size MAE pretraining (20 epochs).
 - [ ] Run the 10 downstream experiments on the cloud.
