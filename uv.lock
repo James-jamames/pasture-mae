@@ -1065,7 +1065,7 @@ wheels = [
 ]
 
 [[package]]
-name = "trabalho-rna"
+name = "pasture-mae"
 version = "0.1.0"
 source = { virtual = "." }
 dependencies = [

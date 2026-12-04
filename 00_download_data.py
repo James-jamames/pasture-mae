@@ -135,7 +135,7 @@ def require_env(name: str) -> str:
 def download_url(url: str, destination: Path, timeout: int = 180) -> None:
     print(f"[samples] downloading {url}")
     request = urllib.request.Request(
-        url, headers={"User-Agent": "trabalho-rna-data-downloader/1.0"}
+        url, headers={"User-Agent": "pasture-mae-data-downloader/1.0"}
     )
     started = time.time()
     with urllib.request.urlopen(request, timeout=timeout) as response:

@@ -1,5 +1,5 @@
 def main():
-    print("Hello from trabalho-rna!")
+    print("Hello from pasture-mae!")
 
 
 if __name__ == "__main__":

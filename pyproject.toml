@@ -1,5 +1,5 @@
 [project]
-name = "trabalho-rna"
+name = "pasture-mae"
 version = "0.1.0"
 description = "Pasture segmentation with a spatial-temporal masked autoencoder"
 readme = "README.md"
