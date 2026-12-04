@@ -635,6 +635,13 @@ def plot_examples(
         raw = np.asarray(chips[int(record["offset"])], dtype=np.uint8)
         rgb = np.stack((raw[2, -1], raw[1, -1], raw[0, -1]), axis=-1)
         rgb = rgb.astype(np.float32) / 255.0
+        # Raw reflectance is dark; stretch the 2-98 percentile range so the
+        # 5x5 chip is visible in the figure.
+        values = rgb.reshape(-1, 3)
+        low, high = np.percentile(values, (2, 98))
+        if high <= low:
+            high = low + 1e-6
+        rgb = np.clip((rgb - low) / (high - low), 0.0, 1.0)
         label = int(record["label"])
         probability = float(probabilities[int(position)])
         prediction = int(probability >= threshold)

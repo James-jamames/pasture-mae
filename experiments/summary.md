@@ -1,6 +1,6 @@
 # Hyperparameter experiments — spatial-temporal point classifier
 
-Generated: 2026-12-04 18:09:21
+Generated: 2026-12-04 18:09:54
 
 All runs use the same tile-level split, data, architecture, and augmentation. Each variant changes one choice from the baseline. Test metrics use a fixed 0.5 threshold.
 
