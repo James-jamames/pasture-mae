@@ -1,15 +1,15 @@
-# Pasture Segmentation in Goiás with a Spatial-Temporal Masked Autoencoder
+# Pasture Classification in Goiás with a Simple Spatial-Temporal CNN
 
-Binary pasture segmentation from Landsat ARD imagery for the state of Goiás,
-Brazil. The approach combines:
+Binary classification of MapBiomas Collection 6 validation points in Goiás,
+Brazil, from Landsat ARD imagery. Each sample is a **5×5 pixel chip** with six
+bimonthly 2020 composites and seven bands; the model predicts whether the
+**central pixel** is pasture (`Pastagem Cultivada`) or not.
 
-1. **Self-supervised pretraining** of a spatial-temporal CNN with a masked
-   autoencoder (MAE) on unlabeled 224×224 chips.
-2. **Point-supervised fine-tuning** for segmentation: the network predicts a
-   full chip, but the loss is computed only at the single pixel whose label is
-   known.
-3. **Final evaluation** against MapBiomas Collection 6 labels at the sample
-   points.
+The model is deliberately small: a 2D CNN on the last composite of the year
+(spatial context) plus a 1D CNN over time for the centre pixel's own 7-band
+series. It has about 15k parameters and trains in seconds on a CPU, so the
+focus of the project is the comparison of training hyperparameters rather than
+maximising accuracy.
 
 ## Data acquisition
 
@@ -45,33 +45,24 @@ The tile IDs are listed in `data/goias_tiles.txt`.
 | Bands | blue, green, red, nir, swir1, swir2, thermal |
 
 The six bimonthly periods are January–February, March–April, May–June,
-July–August, September–October, and November–December. Each tile therefore
-provides a `(6 time steps × 7 bands)` input stack per pixel.
+July–August, September–October, and November–December. Each pixel therefore has
+a `(6 time steps × 7 bands)` series.
 
 Files follow the pattern
 
 ```text
-<band>_glad.swa.ard2_{m|p50}_30m_s_<start>_<end>_go_epsg.4326_v1.tif
+<band>_glad.swa.ard2_m_30m_s_<start>_<end>_go_epsg.4326_v1.tif
 ```
 
-- `m` — bimonthly composite (the main input series; downloaded by default).
-- `p50` — annual 2020 composite (optional reference, not downloaded by default).
-- The pipeline uses 42 files per tile (7 bands × 6 bimonthly composites); the
-  optional annual composites add 7 files per tile.
-
-The tiles are stored under `data/tiles/<tile_id>/`. The entire `data/`
-directory is gitignored and never committed (~12 GB for the bimonthly files;
-~13.9 GB if the annual `p50` files are included). They were obtained from the
-LAPIG archive.
+The pipeline uses the 42 bimonthly files per tile (7 bands × 6 composites).
+Tiles are stored under `data/tiles/<tile_id>/`; the entire `data/` directory is
+gitignored (~12 GB). They were obtained from the LAPIG archive.
 
 ### Samples and labels
 
 The samples are the MapBiomas Collection 6 pasture validation points. The
 Brazil-wide file contains 136,913 points; after filtering to Goiás, 1,709
-points remain in
-`data/goias_pontos_validacao_pastagem_mapbiomas_col6.csv`.
-`00_download_data.py` fetches the Brazil-wide CSV to a temporary file, filters
-it by `uf == "GO"`, and keeps only this final Goiás file.
+points remain.
 
 | Class (`class_2020`) | Points |
 |---|---|
@@ -79,308 +70,213 @@ it by `uf == "GO"`, and keeps only this final Goiás file.
 | Não Pastagem | 1,272 |
 | **Total** | **1,709** |
 
-The dataset is imbalanced: pasture represents about 26% of the Goiás samples.
-This must be taken into account during training and evaluation.
-
-Each point has the following fields:
-
-| Column | Description |
-|---|---|
-| `id` | Validation point identifier |
-| `class_2020` | Target label (pasture / non-pasture) |
-| `campanha` | MapBiomas validation campaign |
-| `lat`, `long` | Coordinates in decimal degrees (WGS84) |
-| `arcodesmat` | Arc of deforestation flag |
-| `amaz_legal`, `matopiba` | Biome/program flags |
-| `bioma` | Biome |
-| `cd_geocmu` | Municipality code |
-| `uf` | State abbreviation |
-
-The state filter uses the `uf` field (`uf == "GO"`), which is the
-authoritative state label in the dataset. A spatial cross-check against the
-full-resolution IBGE Goiás boundary agreed to within 50 m.
-
 Twenty-one points have NoData (255) at the label pixel in every band and date.
-They are dropped during downstream chip generation, leaving **1,688 samples**
-(437 pasture / 1,251 non-pasture).
+They are dropped during chip generation, leaving **1,688 samples** (437 pasture
+/ 1,251 non-pasture). Pasture is only ~26% of the samples, so training uses a
+positive-class weight and evaluation reports F1 and balanced accuracy.
 
 ### Chips
 
-All chips are **224 × 224 pixels** (6.72 km × 6.72 km at 30 m).
+`01_generate_chips.py` writes **one 5×5 chip per validation point**:
 
-- **Pretraining chips:** produced from the 46 tiles with overlapping sliding
-  windows. They are unlabeled and used only by the masked autoencoder.
-- **Downstream chips:** four chips are generated per labeled point (four
-  training examples per sample). The labeled point is placed at a **random
-  position inside each chip**, rather than always at the center, so the model
-  cannot rely on the label always being in the middle of the chip.
+- Shape `(N, 7, 6, 5, 5)` = (sample, band, date, row, column), uint8.
+- The labelled point is exactly the **centre pixel** `[2, 2]`.
+- The window is read from the tile mosaic, so points near tile borders use
+  neighbouring tiles.
+- Points whose centre pixel is NoData in all bands/dates are dropped. NoData
+  inside a retained window is masked to zero after normalization.
+- Total size is about 1.8 MB for all 1,688 samples.
 
-`data/chips/` is populated by `01_generate_chips.py` (see
-[Chip generation](#chip-generation)).
+Because every chip is centred on its label, random flips and 90° rotations are
+valid augmentations.
 
 ## Method
 
-### 1. Masked autoencoder pretraining
+### Model
 
-A two-stream spatial-temporal 3D CNN encoder is pretrained as a masked
-autoencoder on the unlabeled chips. The **spatial stream** processes the six
-static frames; the **temporal stream** processes central frame differences.
-Both use 16×16 patch embeddings and residual 3D convolutions; their features
-are fused and decoded back to the full chip. A random spatiotemporal mask (60%
-by default) is applied with learnable mask tokens, and the loss is computed
-only on masked valid pixels.
+```text
+input (B, 7, 6, 5, 5)
+├─ spatial branch: Nov–Dec composite, all 7 bands, 5×5
+│    Conv2d(7→32, 3×3) + BN + ReLU
+│    Conv2d(32→32, 3×3) + BN + ReLU
+│    global average pool                         → 32 features
+└─ temporal branch: centre pixel, 7 bands × 6 dates
+     Conv1d(7→32, 3) + BN + ReLU
+     Conv1d(32→32, 3) + BN + ReLU
+     average over the six dates                 → 32 features
 
-### 2. Point-supervised fine-tuning
+concatenate 64 features → Dropout → Linear(64→1)   # centre-pixel logit
+```
 
-The pretrained two-stream encoder is **frozen**, and a new, comparably deep
-annual decoder is trained from scratch. The decoder predicts one annual
-224×224 pasture map per chip by averaging the six date logits. Unlike standard
-semantic segmentation training, no segmentation masks are used. Each downstream
-chip carries the label of exactly one pixel, and the loss is computed **only at
-that pixel**; predictions at all other locations are ignored.
+The spatial branch uses the last composite of 2020 as a representative
+snapshot; the temporal branch explicitly models the centre pixel's seasonal
+trajectory.
 
-Because the labeled pixel appears at random positions across the four chips of
-a sample, the model must learn to classify the pixel from its local
-spatial-temporal context rather than from its position in the chip. Tiles are
-never shared between train, validation, and test, so all four chips of a sample
-stay in the same split.
+### Training
 
-### 3. Evaluation
+- **Split:** whole tiles are assigned to train/validation/test (~70/15/15).
+  Every point of a tile stays in one split, preventing spatial leakage.
+- **Loss:** `BCEWithLogitsLoss` with `pos_weight = negatives / positives`.
+- **Augmentation:** random dihedral transforms (8 combinations of rotations and
+  flips) shared across all bands and dates.
+- **Early stopping:** best validation F1, with a configurable patience.
+- **Decision threshold:** fixed at 0.5.
 
-At the end of downstream training, the predictions at the labeled points are
-compared with the MapBiomas Collection 6 classification. The evaluation
-reports point-level binary metrics (accuracy, precision, recall, F1, and the
-confusion matrix). Train/validation/test splits and the exact evaluation
-protocol are defined in the training configuration.
+All assignment axes are configurable from the command line: parameter
+initialization, learning rate, schedule, momentum, optimizer, weight decay,
+and dropout.
+
+### Evaluation
+
+Point-level accuracy, precision, recall, specificity, F1, balanced accuracy,
+AUC, and the confusion matrix. The test labels are never used for model
+selection.
 
 ## Chip generation
 
-One script generates both datasets:
-
 ```bash
-# Unlabeled overlapping chips for MAE pretraining (25% overlap by default)
-uv run python 01_generate_chips.py mae
+# All Goiás points → data/chips/points/
+uv run python 01_generate_chips.py
 
-# Four point-supervised chips per sample
-uv run python 01_generate_chips.py downstream
+# Smoke test on 20 points
+uv run python 01_generate_chips.py --limit-samples 20 --out /tmp/chips_smoke
+
+# Regenerate
+uv run python 01_generate_chips.py --overwrite
 ```
 
-Useful flags: `--limit-tiles N` and `--limit-samples N` for smoke tests,
-`--overwrite` to regenerate, `--stride` for the MAE overlap, and
-`--chips-per-sample` for the downstream count.
+Useful flags: `--chip-size 5`, `--max-invalid-frac 1.0`, `--limit-samples N`,
+`--out`, `--overwrite`. The generator requires at least 3 distinct tiles.
 
 Outputs:
 
 ```text
-data/chips/selfsupervised/
-  shards/<tile>.npy      # (N, 7, 6, 224, 224) uint8
-  index.csv              # tile, row, col, shard offset, NoData fraction
-  stats.json             # per-band mean/std over valid pixels
-  metadata.json
-  parts/                 # per-tile pieces used for resume
-
-data/chips/downstream/
-  shards/<tile>.npy      # (N, 7, 6, 224, 224) uint8
-  index.csv              # sample, class, label row/col, shard offset
-  dropped.csv            # samples with NoData at the label pixel
-  stats.json
-  metadata.json
+data/chips/points/
+  chips.npy      # (N, 7, 6, 5, 5) uint8, memory-mappable
+  labels.npy     # (N,) uint8, 0/1
+  index.csv      # sample_id, class, label, tile, lat/long, offset
+  dropped.csv    # points with a NoData centre pixel
+  stats.json     # per-band mean/std over valid pixels
+  metadata.json  # counts, shape, timings
 ```
 
-Chips keep the raw uint8 values and NoData = 255. Normalization and masking
-belong in the training `Dataset`; `stats.json` provides the per-band means and
-standard deviations. Shards are memory-mappable for PyTorch:
-
-```python
-import numpy as np
-
-shard = np.load("data/chips/downstream/shards/048W_14S.npy", mmap_mode="r")
-chip = shard[offset]  # (7, 6, 224, 224) uint8
-```
-
-Full runs produce **26,404 pretraining chips (~55.6 GB; 92 chips skipped for
-more than 50% NoData)** and **6,752 downstream chips (~14.2 GB)**.
-
-## MAE pretraining
-
-`02_train_mae.py` trains the two-stream MAE:
+## Training a model
 
 ```bash
-# All chips
-uv run python 02_train_mae.py --num-chips 0 --epochs 50 --batch-size 8 --amp auto
-
-# Quick CPU subset
-uv run python 02_train_mae.py --num-chips 64 --epochs 1 --batch-size 2 \
-  --num-workers 0 --device cpu --max-steps 20
+uv run python 02_train_classifier.py
 ```
 
-`--num-chips 0` uses all 26,404 chips; a positive value selects that many
-randomly with `--seed`. The script auto-selects CUDA and falls back to CPU.
-Outputs under `output/mae/`:
+Defaults: 40 epochs, batch 128, AdamW at 1e-3 with cosine decay, weight decay
+0.01, dropout 0.1, dihedral augmentation, early stopping after 10 epochs
+without improvement. The script auto-selects CUDA and falls back to CPU.
 
-- `metrics.csv` — per-epoch training/validation metrics.
-- `metrics.json` — final masked MSE/MAE/RMSE/PSNR, per-band RMSE/MAE, config,
-  split sizes, parameter count, and peak memory.
-- `final_model.pt` — best pretrained **full model** plus `model_config`,
-  `data_config`, and final metrics; use this for downstream fine-tuning.
-- `encoder.pt` — encoder-only weights (`spatial_*`, `temporal_*`, `fusion`,
-  positional/mask-token parameters) plus the same configs.
-- `best.pt`, `last.pt` — training checkpoints (including optimizer state).
-- `visuals/*.png` — five random chips, six dates each, original vs
-  reconstruction.
-- `selected_indices.npy`, `train_indices.npy`, `val_indices.npy`,
-  `config.json`.
+Outputs under `output/classifier/`:
 
-Loading the exported model later:
+- `metrics.csv` — per-epoch training/validation history.
+- `metrics.json` — config, split, parameter count, validation/test metrics.
+- `config.json`, `split.json`, and the train/validation/test index arrays.
+- `best.pt`, `last.pt`, `final_model.pt` — the final model includes
+  `model_config`, `data_config`, split, and metrics.
+- `test_predictions.csv` — sample-level probabilities and predictions.
+- `figures/` — training curves, confusion matrix, ROC curve, and example chips.
+
+Loading the exported model:
 
 ```python
 import torch
 
-checkpoint = torch.load("output/mae/final_model.pt", map_location="cpu", weights_only=False)
-state_dict = checkpoint["model"]
-model_config = checkpoint["model_config"]  # dim, patch, depths, ...
-data_config = checkpoint["data_config"]    # bands, dates, mean/std, normalization
+checkpoint = torch.load(
+    "output/classifier/final_model.pt", map_location="cpu", weights_only=False
+)
+model_config = checkpoint["model_config"]
+data_config = checkpoint["data_config"]   # bands, dates, mean/std
 ```
-
-MSE/MAE/RMSE/PSNR are computed on masked valid pixels using reflectance in
-[0, 1] after denormalization; the training loss is in normalized space. The
-default model has ~4M parameters and fits comfortably in 10 GB with batch 8; a
-CPU smoke run used ~1.1 GB.
-
-## Downstream fine-tuning
-
-`03_train_downstream.py` trains a new annual decoder while keeping the
-pretrained encoder frozen:
-
-```bash
-uv run python 03_train_downstream.py \
-  --encoder output/mae_cpu/encoder.pt \
-  --epochs 30 --batch-size 8 --amp auto
-```
-
-- **Tile-level split:** 20% test, then 70/30 train/validation from the rest.
-  Every chip of a tile stays in one split; seed 42 gives
-  940 train / 410 validation / 338 test samples.
-- **Frozen encoder:** every pretrained parameter has `requires_grad=False` and
-  the encoder stays in eval mode; only the decoder is optimized.
-- **New decoder:** a 4-block 3D CNN at the encoder width, producing one annual
-  2020 pasture map per chip.
-- **Loss:** BCE only at the labelled point; automatic positive-class weighting.
-- **Metrics:** chip- and sample-level accuracy, precision, recall, F1, and
-  balanced accuracy.
-- **Visuals:** five held-out test samples with the annual 2020 composite and the
-  predicted pasture mask overlaid.
-
-Outputs under `output/downstream/`:
-
-- `metrics.csv` and `metrics.json` — training history plus validation/test
-  metrics.
-- `best.pt` and `final_model.pt` — best/final downstream checkpoints.
-- `split.json` — tile lists and split counts.
-- `test_predictions.csv` — sample-level test probabilities.
-- `visuals/*.png` — five annual test segmentations.
 
 ## Hyperparameter experiments
 
-`04_run_experiments.py` orchestrates the professor's comparison:
-
-- **Stage 0:** full-size MAE pretraining on all 26,404 chips for 20 epochs.
-  If interrupted, it resumes from `output/mae/last.pt`.
-- **Stage 1:** 10 downstream runs with the same encoder and tile split,
-  10 epochs × 200 steps/epoch, validation every 2 epochs, full test.
-- Incomplete downstream runs restart from the beginning; completed runs are
-  skipped. `--max-minutes` limits the downstream suite; the full MAE is
-  resumable and not time-capped.
+`03_run_experiments.py` trains one variant per choice with the same data,
+split, architecture, and seed, then aggregates the results:
 
 | Axis | Variants |
 |---|---|
 | initialization | default, Xavier, Kaiming |
 | learning rate | 1e-3, 1e-4 |
-| LR schedule | cosine, step |
+| LR schedule | cosine, step, none |
+| momentum | 0.9, 0.99 (Adam β1 / RMSProp momentum) |
 | optimizer | AdamW, Adam, RMSProp |
-| momentum | 0.9, 0.99 |
-| regularization | weight decay 0.01/0.1, dropout 0.2 |
+| regularization | weight decay 0.01/0.1, dropout 0.1/0.2 |
 
 ```bash
-# smoke test using the current encoder (no full pretraining)
-uv run python 04_run_experiments.py --smoke --skip-pretrain \
-  --encoder output/mae_cpu/encoder.pt \
-  --device cpu --amp off --num-workers 0
+uv run python 03_run_experiments.py --list
+uv run python 03_run_experiments.py --dry-run
+uv run python 03_run_experiments.py --smoke --only baseline
 
-# cloud run
-uv run python 04_run_experiments.py \
-  --pretrain --mae-epochs 20 --max-minutes 120
+# Full suite (11 runs)
+uv run python 03_run_experiments.py
 ```
 
-Heavy per-run artifacts go to `output/experiments/<run>/` (gitignored).
-Small report artifacts go to `experiments/`:
+Runs are resumable through `output/experiments/state.json`; completed runs are
+skipped and interrupted runs restart from scratch. Per-run artifacts stay in
+gitignored `output/experiments/<run>/`. Tracked reports go to `experiments/`:
 
-- `summary.json` — every run's config, history, validation/test metrics, and
-  **confusion matrices**.
-- `results.csv` and `summary.md` — comparison tables, best run, and axes.
-- `pretrain.json` — full MAE metrics.
-- `figures/` — pretraining curves, test-F1 ranking, validation curves, axis
-  effects, best confusion matrix, and the best run's five test segmentations.
+- `summary.json` — every run's config, history, metrics, confusion matrix.
+- `results.csv` and `summary.md` — comparison tables and axis variants.
+- `figures/` — test-F1 ranking, validation curves, axis effects, best
+  confusion matrix, and the best run's example chips and curves.
+
+## Results
+
+The full suite (11 runs, seed 42, 40 epochs) is stored in `experiments/`. The
+best run used a constant learning rate (`sched_none`): test F1 0.491, balanced
+accuracy 0.655, AUC 0.705. The baseline reached F1 0.480.
+
+| Axis | Variants (test F1) |
+|---|---|
+| initialization | default 0.480, Xavier 0.473, Kaiming 0.465 |
+| learning rate | 1e-3 0.480, 1e-4 0.441 |
+| schedule | none 0.491, cosine 0.480, step 0.463 |
+| momentum | 0.9 0.480, 0.99 0.398 |
+| optimizer | AdamW 0.480, RMSProp 0.476, Adam 0.474 |
+| regularization | weight decay 0.1 0.486, dropout 0.2 0.483, baseline 0.480 |
+
+The held-out test set has only 255 points (65 pasture), so differences of a
+few hundredths are within noise. The comparison shows how the choices affect a
+small model; it is not intended as a performance benchmark.
 
 ## Repository layout
 
 ```text
-00_download_data.py                           # download tiles + Goiás points
-01_generate_chips.py                          # MAE + downstream chip generation
-02_train_mae.py                               # two-stream MAE pretraining
-03_train_downstream.py                        # frozen encoder + annual decoder
-04_run_experiments.py                         # full pretrain + hyperparameter suite
-.env.example                                  # credential template (copy to .env)
-data/                                         # gitignored, never committed
-  tiles/                                      # Landsat ARD tiles (~12 GB)
-  chips/
-    selfsupervised/                           # MAE shards + index/stats
-    downstream/                               # point-supervised shards + index/stats
-  goias_tiles.txt                             # 46 tile IDs covering Goiás
+00_download_data.py        # download tiles + Goiás points
+01_generate_chips.py       # 5x5 chips centred on each point
+02_train_classifier.py     # two-branch spatial-temporal CNN
+03_run_experiments.py      # hyperparameter comparison suite
+main.py                    # prints the pipeline summary
+.env.example               # credential template (copy to .env)
+data/                      # gitignored, never committed
+  tiles/                   # Landsat ARD tiles (~12 GB)
+  chips/points/            # 5x5 chips (~1.8 MB)
+  goias_tiles.txt
   goias_pontos_validacao_pastagem_mapbiomas_col6.csv
-output/                                       # per-run artifacts (gitignored)
-experiments/                                  # aggregate metrics/figures (tracked)
-main.py                                       # placeholder entrypoint
-AGENTS.md                                     # notes for AI coding sessions
-pyproject.toml                                # uv / Python 3.12 project
+output/                    # per-run artifacts (gitignored)
+experiments/               # aggregate metrics/figures (tracked)
+AGENTS.md                  # notes for AI coding sessions
+pyproject.toml             # uv / Python 3.12 project
 ```
-
-All scripts live in the repository root. The entire `data/` directory is
-gitignored and is never uploaded. Generated `output/` artifacts (metrics,
-checkpoints, figures) are also gitignored; aggregate experiment results in
-`experiments/` are tracked.
 
 ## Setup
 
-The project uses Python 3.12 managed by `uv`. `numpy`, `rasterio`,
+The project uses Python 3.12 managed with `uv`. `numpy`, `rasterio`,
 `python-dotenv`, PyTorch, and matplotlib are installed. Data acquisition also
-needs `rsync` and `ssh` on the machine. PyTorch was resolved with the default
-CUDA build; on the 10 GB GPU machine, reinstall the wheel matching its
-driver/CUDA version if necessary.
+needs `rsync` and `ssh`.
 
 ```bash
 cp .env.example .env          # fill in the LAPIG credentials
 uv run python 00_download_data.py
-uv run python 01_generate_chips.py --help
-uv run python 02_train_mae.py --help
-uv run python 03_train_downstream.py --help
-uv run python 04_run_experiments.py --help
+uv run python 01_generate_chips.py
+uv run python 02_train_classifier.py --help
+uv run python 03_run_experiments.py --help
 uv run python main.py
 ```
-
-## Project status
-
-- [x] Download the 46 Landsat ARD tiles covering Goiás (2020).
-- [x] Filter the MapBiomas validation points to Goiás (1,709 points).
-- [x] Add `00_download_data.py` for reproducible data acquisition.
-- [x] Document data, samples, and method in this README.
-- [x] Generate pretraining and downstream chips.
-- [x] Implement the two-stream MAE training script (CPU smoke-tested).
-- [x] Implement the frozen-encoder downstream script (CPU smoke-tested).
-- [x] Implement the full pretrain + hyperparameter experiment runner (CPU smoke-tested).
-- [ ] Run the full-size MAE pretraining (20 epochs).
-- [ ] Run the 10 downstream experiments on the cloud.
-- [ ] Evaluate against MapBiomas Collection 6 and run the training experiments.
 
 ## Data sources
 

@@ -1,23 +1,25 @@
 #!/usr/bin/env python3
-"""Generate 224x224 Landsat ARD chips for the pasture-segmentation project.
+"""Generate 5x5 chips centred on the MapBiomas pasture validation points.
 
-Two subcommands write PyTorch-friendly data under ``data/chips``:
+Each labelled sample becomes exactly one chip with shape ``(7, 6, 5, 5)``
+(band, bimonthly date, row, column).  The validation point is the **central
+pixel** of the chip, so the supervised task is a single binary decision per
+chip: is the centre pixel pasture (``Pastagem Cultivada``) or not?
 
-    mae          overlapping, unlabeled chips for masked-autoencoder pretraining
-    downstream   four chips per labeled point for point-supervised fine-tuning
+The uint8 chips are written to a single memory-mappable ``.npy`` file (about
+74 MB for all 1,688 samples), together with labels, an index CSV, per-band
+statistics, and metadata.  The whole ``data/`` tree is gitignored.
 
-Chips are stored as uint8 ``.npy`` shards shaped ``(N, C, T, H, W)`` with
-``C = 7`` bands, ``T = 6`` bimonthly dates, ``H = W = 224``.  That layout can be
-opened with ``np.load(path, mmap_mode="r")`` and consumed by a
-``torch.utils.data.Dataset``/``DataLoader`` without loading a shard into RAM.
+Example
+-------
+    # All Goiás points (writes data/chips/points/)
+    uv run python 01_generate_chips.py
 
-Examples
---------
-    uv run python 01_generate_chips.py mae --limit-tiles 1
-    uv run python 01_generate_chips.py downstream --limit-samples 20
+    # Quick check with the first 20 points
+    uv run python 01_generate_chips.py --limit-samples 20
 
-    uv run python 01_generate_chips.py mae
-    uv run python 01_generate_chips.py downstream
+    # Regenerate from scratch
+    uv run python 01_generate_chips.py --overwrite
 """
 
 from __future__ import annotations
@@ -29,7 +31,6 @@ import json
 import math
 import os
 import re
-import shutil
 import time
 from pathlib import Path
 
@@ -55,6 +56,7 @@ TILE_PX = 4004  # each GeoTIFF is 4004 x 4004
 GRID_PX = 4000  # one degree at 0.00025 deg (~30 m)
 PIXEL_DEG = 0.00025
 NODATA = 255
+POSITIVE_CLASS = "Pastagem Cultivada"
 
 # Global pixel-grid anchors.  Tile (cW, rS) is placed at
 # gx = (C_REF - c) * GRID_PX, gy = (r - R_REF) * GRID_PX.
@@ -63,29 +65,17 @@ R_REF = 12
 
 TILE_RE = re.compile(r"^(\d{3})W_(\d{2})S$")
 
-MAE_FIELDS = [
-    "chip_id",
-    "shard",
-    "offset",
-    "tile",
-    "row",
-    "col",
-    "invalid_frac",
-]
-
-DOWNSTREAM_FIELDS = [
+INDEX_FIELDS = [
     "chip_id",
     "sample_id",
     "class_2020",
+    "label",
     "tile",
     "tile_row",
     "tile_col",
     "lat",
     "long",
-    "label_row",
-    "label_col",
     "invalid_frac",
-    "shard",
     "offset",
 ]
 
@@ -147,17 +137,6 @@ def point_to_global(lon: float, lat: float) -> tuple[int, int, int, int, int, in
     return gx0 + col, gy0 + row, c, r, col, row
 
 
-def read_tiles(tiles_file: Path) -> list[str]:
-    tiles: list[str] = []
-    for line in tiles_file.read_text(encoding="utf-8").splitlines():
-        tile = line.strip()
-        if not tile or tile.startswith("#"):
-            continue
-        parse_tile(tile)
-        tiles.append(tile)
-    return sorted(set(tiles))
-
-
 def existing_tiles(tiles_dir: Path) -> set[str]:
     tiles: set[str] = set()
     for path in tiles_dir.iterdir():
@@ -201,46 +180,17 @@ class BandStats:
                 self.add(band_index, chip[band_index, date_index])
 
     def to_dict(self) -> dict[str, dict[str, float | int]]:
-        return {
-            "sum": {b: float(self.total[i]) for i, b in enumerate(BANDS)},
-            "sumsq": {b: float(self.total_sq[i]) for i, b in enumerate(BANDS)},
-            "count": {b: int(self.count[i]) for i, b in enumerate(BANDS)},
-        }
-
-
-def merge_stats_parts(parts_dir: Path, args: argparse.Namespace) -> dict:
-    total = {b: 0.0 for b in BANDS}
-    total_sq = {b: 0.0 for b in BANDS}
-    count = {b: 0 for b in BANDS}
-
-    for path in sorted(parts_dir.glob("*_stats.json")):
-        data = json.loads(path.read_text(encoding="utf-8"))
-        for band in BANDS:
-            total[band] += float(data["sum"][band])
-            total_sq[band] += float(data["sumsq"][band])
-            count[band] += int(data["count"][band])
-
-    band_stats = {}
-    for band in BANDS:
-        n = count[band]
-        mean = total[band] / n if n else 0.0
-        variance = total_sq[band] / n - mean * mean if n else 0.0
-        band_stats[band] = {
-            "mean": mean,
-            "std": math.sqrt(max(variance, 0.0)),
-            "count": n,
-        }
-
-    return {
-        "bands": list(BANDS),
-        "dates": list(DATES),
-        "chip_size": args.chip_size,
-        "nodata": NODATA,
-        "dtype": "uint8",
-        "channel_order": ["band", "time", "height", "width"],
-        "band_stats": band_stats,
-        "normalization": "mean/std are on raw uint8 values (0-255); divide by 255 first if desired",
-    }
+        stats: dict[str, dict[str, float | int]] = {}
+        for band_index, band in enumerate(BANDS):
+            n = int(self.count[band_index])
+            mean = self.total[band_index] / n if n else 0.0
+            variance = self.total_sq[band_index] / n - mean * mean if n else 0.0
+            stats[band] = {
+                "mean": float(mean),
+                "std": float(math.sqrt(max(variance, 0.0))),
+                "count": n,
+            }
+        return stats
 
 
 # ---------------------------------------------------------------------------
@@ -258,20 +208,6 @@ def require_file(path: Path, label: str) -> None:
         raise SystemExit(f"{label} not found: {path.resolve()}")
 
 
-def ensure_output(out: Path, overwrite: bool) -> None:
-    """Create the output tree; all generated directories are created on demand."""
-    out.mkdir(parents=True, exist_ok=True)
-    shards = out / "shards"
-    parts = out / "parts"
-    if overwrite:
-        shutil.rmtree(shards, ignore_errors=True)
-        shutil.rmtree(parts, ignore_errors=True)
-        for name in ("index.csv", "dropped.csv", "stats.json", "metadata.json"):
-            (out / name).unlink(missing_ok=True)
-    shards.mkdir(parents=True, exist_ok=True)
-    parts.mkdir(parents=True, exist_ok=True)
-
-
 def write_csv(path: Path, fieldnames: list[str], rows: list[dict]) -> None:
     tmp = path.with_suffix(path.suffix + ".tmp")
     with open(tmp, "w", newline="", encoding="utf-8") as handle:
@@ -287,40 +223,17 @@ def write_json(path: Path, data: dict) -> None:
     os.replace(tmp, path)
 
 
-def merge_csv_parts(parts: list[Path], out: Path, fieldnames: list[str]) -> int:
-    rows: list[dict] = []
-    for path in sorted(parts):
-        with open(path, newline="", encoding="utf-8") as handle:
-            rows.extend(csv.DictReader(handle))
-    write_csv(out, fieldnames, rows)
-    return len(rows)
+def save_npy(path: Path, array: np.ndarray) -> None:
+    """Write ``array`` atomically (``np.save`` would append a second .npy)."""
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    with open(tmp, "wb") as handle:
+        np.save(handle, array)
+    os.replace(tmp, path)
 
 
 # ---------------------------------------------------------------------------
 # Raster reading
 # ---------------------------------------------------------------------------
-
-
-def load_tile_stack(
-    tiles_dir: Path, tile: str, stats: BandStats | None = None
-) -> tuple[np.ndarray, np.ndarray]:
-    """Load ``(band, date, row, col)`` for a tile and its invalid-pixel mask."""
-    stack = np.empty((len(BANDS), len(DATES), TILE_PX, TILE_PX), dtype=np.uint8)
-    invalid = np.zeros((TILE_PX, TILE_PX), dtype=bool)
-
-    for band_index, band in enumerate(BANDS):
-        for date_index, date in enumerate(DATES):
-            path = band_path(tiles_dir, tile, band, date)
-            with rasterio.open(path) as src:
-                array = src.read(1)
-            if array.shape != (TILE_PX, TILE_PX):
-                raise ValueError(f"unexpected shape {array.shape} in {path}")
-            stack[band_index, date_index] = array
-            invalid |= array == NODATA
-            if stats is not None:
-                stats.add(band_index, array)
-
-    return stack, invalid
 
 
 def read_mosaic_region(
@@ -336,9 +249,7 @@ def read_mosaic_region(
     Adjacent tiles overlap by 4 pixels.  Every overlapping pixel is read, but
     NoData values never overwrite valid ones.
     """
-    out = np.full(
-        (len(BANDS), len(DATES), height, width), NODATA, dtype=np.uint8
-    )
+    out = np.full((len(BANDS), len(DATES), height, width), NODATA, dtype=np.uint8)
     gx1 = gx0 + width - 1
     gy1 = gy0 + height - 1
 
@@ -377,9 +288,7 @@ def read_mosaic_region(
                 for date_index, date in enumerate(DATES):
                     path = band_path(tiles_dir, tile, band, date)
                     with rasterio.open(path) as src:
-                        array = src.read(
-                            1, window=Window(lx0, ly0, read_w, read_h)
-                        )
+                        array = src.read(1, window=Window(lx0, ly0, read_w, read_h))
                     dst = out[
                         band_index,
                         date_index,
@@ -392,163 +301,11 @@ def read_mosaic_region(
 
 
 # ---------------------------------------------------------------------------
-# Chip geometry
+# Points
 # ---------------------------------------------------------------------------
 
 
-def window_positions(size: int, chip: int, stride: int) -> list[int]:
-    last = size - chip
-    if last < 0:
-        raise ValueError(f"chip size {chip} is larger than raster size {size}")
-    positions = list(range(0, last + 1, stride))
-    if not positions or positions[-1] != last:
-        positions.append(last)
-    return positions
-
-
-def chip_positions(
-    sample_id: int, count: int, chip: int, seed: int
-) -> np.ndarray:
-    """Deterministic (row, col) label positions inside the four chips."""
-    seed_seq = np.random.SeedSequence([seed, int(sample_id)])
-    rng = np.random.default_rng(seed_seq)
-    return rng.integers(0, chip, size=(count, 2), dtype=np.int64)
-
-
-# ---------------------------------------------------------------------------
-# MAE chips
-# ---------------------------------------------------------------------------
-
-
-def generate_mae(args: argparse.Namespace) -> None:
-    out = Path(args.out)
-    tiles_dir = Path(args.tiles_dir)
-    tiles_file = Path(args.tiles_file)
-
-    require_dir(tiles_dir, "tiles directory")
-    require_file(tiles_file, "tiles manifest")
-    tiles = read_tiles(tiles_file)
-    if args.limit_tiles:
-        tiles = tiles[: args.limit_tiles]
-    if not tiles:
-        raise SystemExit("no tiles to process")
-
-    missing = [tile for tile in tiles if not (tiles_dir / tile).is_dir()]
-    if missing:
-        raise SystemExit(f"missing tile directories: {', '.join(missing[:5])}")
-
-    ensure_output(out, args.overwrite)
-
-    started = time.time()
-    total_chips = 0
-    for index, tile in enumerate(tiles, start=1):
-        shard = out / "shards" / f"{tile}.npy"
-        part = out / "parts" / f"{tile}.csv"
-        stats_part = out / "parts" / f"{tile}_stats.json"
-
-        if shard.exists() and part.exists() and stats_part.exists():
-            print(f"[mae] {index:02d}/{len(tiles)} {tile}: already done, skipping")
-            continue
-
-        tile_started = time.time()
-        stats = BandStats()
-        stack, invalid = load_tile_stack(tiles_dir, tile, stats=stats)
-        positions = window_positions(TILE_PX, args.chip_size, args.stride)
-
-        windows: list[tuple[int, int, float]] = []
-        skipped = 0
-        for row in positions:
-            for col in positions:
-                invalid_frac = float(
-                    invalid[
-                        row : row + args.chip_size, col : col + args.chip_size
-                    ].mean()
-                )
-                if invalid_frac <= args.max_invalid_frac:
-                    windows.append((row, col, invalid_frac))
-                else:
-                    skipped += 1
-
-        tmp = shard.with_suffix(".npy.tmp")
-        shard_array = np.lib.format.open_memmap(
-            tmp,
-            mode="w+",
-            dtype=np.uint8,
-            shape=(len(windows), len(BANDS), len(DATES), args.chip_size, args.chip_size),
-        )
-        rows: list[dict] = []
-        for offset, (row, col, invalid_frac) in enumerate(windows):
-            chip = stack[
-                :,
-                :,
-                row : row + args.chip_size,
-                col : col + args.chip_size,
-            ]
-            shard_array[offset] = chip
-            rows.append(
-                {
-                    "chip_id": f"{tile}_{row:04d}_{col:04d}",
-                    "shard": f"shards/{tile}.npy",
-                    "offset": offset,
-                    "tile": tile,
-                    "row": row,
-                    "col": col,
-                    "invalid_frac": f"{invalid_frac:.6f}",
-                }
-            )
-        shard_array.flush()
-        del shard_array
-        os.replace(tmp, shard)
-
-        write_csv(part, MAE_FIELDS, rows)
-        write_json(stats_part, stats.to_dict())
-
-        total_chips += len(rows)
-        elapsed = time.time() - tile_started
-        print(
-            f"[mae] {index:02d}/{len(tiles)} {tile}: "
-            f"{len(rows)} chips, {skipped} skipped, {elapsed:.1f}s"
-        )
-
-        del stack, invalid
-        gc.collect()
-
-    shard_files = sorted((out / "shards").glob("*.npy"))
-    total_index = merge_csv_parts(
-        sorted((out / "parts").glob("*.csv")), out / "index.csv", MAE_FIELDS
-    )
-    stats = merge_stats_parts(out / "parts", args)
-    stats["chips"] = total_index
-    stats["tiles"] = len(tiles)
-    stats["stride"] = args.stride
-    stats["max_invalid_frac"] = args.max_invalid_frac
-    write_json(out / "stats.json", stats)
-
-    size_bytes = sum(path.stat().st_size for path in shard_files)
-    write_json(
-        out / "metadata.json",
-        {
-            "mode": "mae",
-            "args": vars(args),
-            "chips": total_index,
-            "tiles": len(tiles),
-            "shard_files": len(shard_files),
-            "shard_bytes": size_bytes,
-            "elapsed_seconds": time.time() - started,
-        },
-    )
-    print(
-        f"[mae] done: {total_index} chips across {len(shard_files)} shards, "
-        f"{size_bytes / 1e9:.1f} GB, {time.time() - started:.1f}s"
-    )
-
-
-# ---------------------------------------------------------------------------
-# Downstream chips
-# ---------------------------------------------------------------------------
-
-
-def read_points(path: Path, chip: int, limit: int | None) -> list[dict]:
+def read_points(path: Path, limit: int | None) -> list[dict]:
     points: list[dict] = []
     seen: set[int] = set()
     with open(path, newline="", encoding="utf-8") as handle:
@@ -562,18 +319,18 @@ def read_points(path: Path, chip: int, limit: int | None) -> list[dict]:
             if sample_id in seen:
                 raise ValueError(f"duplicate sample id {sample_id}")
             seen.add(sample_id)
-            gx, gy, c, r, col, row_px = point_to_global(lon, lat)
+            _, _, c, r, col, row_px = point_to_global(lon, lat)
+            class_name = row.get("class_2020", "").strip()
             points.append(
                 {
                     "sample_id": sample_id,
-                    "class_2020": row.get("class_2020", ""),
+                    "class_2020": class_name,
+                    "label": 1 if class_name == POSITIVE_CLASS else 0,
                     "lat": lat,
                     "long": lon,
                     "tile": tile_id(c, r),
                     "tile_row": row_px,
                     "tile_col": col,
-                    "gx": gx,
-                    "gy": gy,
                 }
             )
 
@@ -582,53 +339,72 @@ def read_points(path: Path, chip: int, limit: int | None) -> list[dict]:
         points = points[:limit]
     for point in points:
         if not (0 <= point["tile_row"] < TILE_PX and 0 <= point["tile_col"] < TILE_PX):
-            raise ValueError(f"point outside tile: {point}")
+            raise ValueError(f"point outside its tile: {point}")
     return points
 
 
-def generate_downstream(args: argparse.Namespace) -> None:
+# ---------------------------------------------------------------------------
+# Generation
+# ---------------------------------------------------------------------------
+
+
+def generate(args: argparse.Namespace) -> None:
     out = Path(args.out)
     tiles_dir = Path(args.tiles_dir)
     points_file = Path(args.points)
 
     require_dir(tiles_dir, "tiles directory")
     require_file(points_file, "points CSV")
-    points = read_points(points_file, args.chip_size, args.limit_samples)
+    if args.chip_size < 3:
+        raise SystemExit("--chip-size must be at least 3")
+
+    points = read_points(points_file, args.limit_samples)
     if not points:
         raise SystemExit("no points to process")
 
-    ensure_output(out, args.overwrite)
     available = existing_tiles(tiles_dir)
+    point_tiles = {point["tile"] for point in points}
+    missing = sorted(point_tiles - available)
+    if missing:
+        raise SystemExit(
+            "missing tile directories: " + ", ".join(missing[:5])
+        )
+
+    index_path = out / "index.csv"
+    if index_path.exists() and not args.overwrite:
+        raise SystemExit(
+            f"{out} already contains generated chips; pass --overwrite to replace them"
+        )
+    out.mkdir(parents=True, exist_ok=True)
 
     groups: dict[str, list[dict]] = {}
     for point in points:
         groups.setdefault(point["tile"], []).append(point)
 
     started = time.time()
-    margin = args.chip_size - 1
+    margin = args.chip_size // 2
     padded_size = TILE_PX + 2 * margin
-    dropped_all: list[dict] = []
+    stats = BandStats()
+    chips: list[np.ndarray] = []
+    labels: list[int] = []
+    rows: list[dict] = []
+    dropped: list[dict] = []
 
-    for index, tile in enumerate(sorted(groups), start=1):
-        shard = out / "shards" / f"{tile}.npy"
-        part = out / "parts" / f"{tile}.csv"
-        stats_part = out / "parts" / f"{tile}_stats.json"
-        dropped_part = out / "parts" / f"{tile}_dropped.csv"
+    def drop(point: dict, reason: str) -> None:
+        dropped.append(
+            {
+                "sample_id": point["sample_id"],
+                "class_2020": point["class_2020"],
+                "tile": point["tile"],
+                "tile_row": point["tile_row"],
+                "tile_col": point["tile_col"],
+                "lat": point["lat"],
+                "long": point["long"],
+                "reason": reason,
+            }
+        )
 
-        if (
-            shard.exists()
-            and part.exists()
-            and stats_part.exists()
-            and dropped_part.exists()
-        ):
-            with open(dropped_part, newline="", encoding="utf-8") as handle:
-                dropped_all.extend(csv.DictReader(handle))
-            print(
-                f"[downstream] {index:02d}/{len(groups)} {tile}: "
-                "already done, skipping"
-            )
-            continue
-
+    for number, tile in enumerate(sorted(groups), start=1):
         tile_started = time.time()
         c, r = parse_tile(tile)
         tx0, ty0 = tile_origin(c, r)
@@ -641,142 +417,118 @@ def generate_downstream(args: argparse.Namespace) -> None:
             padded_size,
         )
 
-        tile_points = sorted(groups[tile], key=lambda item: item["sample_id"])
-        valid_points: list[dict] = []
-        dropped: list[dict] = []
-        for point in tile_points:
-            label = padded[
+        for point in sorted(groups[tile], key=lambda item: item["sample_id"]):
+            center_row = point["tile_row"] + margin
+            center_col = point["tile_col"] + margin
+            center_values = padded[:, :, center_row, center_col]
+            if not bool((center_values != NODATA).any()):
+                drop(point, "centre pixel is NoData in all bands/dates")
+                continue
+
+            origin_y = center_row - margin
+            origin_x = center_col - margin
+            chip = padded[
                 :,
                 :,
-                point["tile_row"] + margin,
-                point["tile_col"] + margin,
+                origin_y : origin_y + args.chip_size,
+                origin_x : origin_x + args.chip_size,
             ]
-            if bool((label != NODATA).any()):
-                valid_points.append(point)
-            else:
-                dropped.append(
-                    {
-                        "sample_id": point["sample_id"],
-                        "class_2020": point["class_2020"],
-                        "tile": tile,
-                        "tile_row": point["tile_row"],
-                        "tile_col": point["tile_col"],
-                        "lat": point["lat"],
-                        "long": point["long"],
-                        "reason": "label pixel is NoData in all bands/dates",
-                    }
+            if chip.shape[2:] != (args.chip_size, args.chip_size):
+                raise RuntimeError(
+                    f"bad chip shape {chip.shape} for sample {point['sample_id']}"
                 )
 
-        count = len(valid_points) * args.chips_per_sample
-        tmp = shard.with_suffix(".npy.tmp")
-        shard_array = np.lib.format.open_memmap(
-            tmp,
-            mode="w+",
-            dtype=np.uint8,
-            shape=(count, len(BANDS), len(DATES), args.chip_size, args.chip_size),
-        )
+            invalid_frac = float((chip == NODATA).mean())
+            if invalid_frac > args.max_invalid_frac:
+                drop(
+                    point,
+                    f"invalid fraction {invalid_frac:.3f} exceeds "
+                    f"{args.max_invalid_frac:.3f}",
+                )
+                continue
 
-        stats = BandStats()
-        rows: list[dict] = []
-        for point_index, point in enumerate(valid_points):
-            positions = chip_positions(
-                point["sample_id"],
-                args.chips_per_sample,
-                args.chip_size,
-                args.seed,
+            chip = np.ascontiguousarray(chip)
+            offset = len(chips)
+            chips.append(chip)
+            labels.append(int(point["label"]))
+            stats.add_chip(chip)
+            rows.append(
+                {
+                    "chip_id": f"{point['sample_id']}_{args.chip_size}",
+                    "sample_id": point["sample_id"],
+                    "class_2020": point["class_2020"],
+                    "label": int(point["label"]),
+                    "tile": tile,
+                    "tile_row": point["tile_row"],
+                    "tile_col": point["tile_col"],
+                    "lat": point["lat"],
+                    "long": point["long"],
+                    "invalid_frac": f"{invalid_frac:.6f}",
+                    "offset": offset,
+                }
             )
-            for chip_index in range(args.chips_per_sample):
-                label_row = int(positions[chip_index, 0])
-                label_col = int(positions[chip_index, 1])
-                origin_x = point["tile_col"] + margin - label_col
-                origin_y = point["tile_row"] + margin - label_row
-                chip = padded[
-                    :,
-                    :,
-                    origin_y : origin_y + args.chip_size,
-                    origin_x : origin_x + args.chip_size,
-                ]
-                if chip.shape[2:] != (args.chip_size, args.chip_size):
-                    raise RuntimeError(
-                        f"bad chip shape {chip.shape} for sample {point['sample_id']}"
-                    )
 
-                offset = point_index * args.chips_per_sample + chip_index
-                shard_array[offset] = chip
-                stats.add_chip(chip)
-                invalid_frac = float((chip == NODATA).mean())
-                rows.append(
-                    {
-                        "chip_id": f"{point['sample_id']}_{chip_index}",
-                        "sample_id": point["sample_id"],
-                        "class_2020": point["class_2020"],
-                        "tile": tile,
-                        "tile_row": point["tile_row"],
-                        "tile_col": point["tile_col"],
-                        "lat": point["lat"],
-                        "long": point["long"],
-                        "label_row": label_row,
-                        "label_col": label_col,
-                        "invalid_frac": f"{invalid_frac:.6f}",
-                        "shard": f"shards/{tile}.npy",
-                        "offset": offset,
-                    }
-                )
-
-        shard_array.flush()
-        del shard_array
-        os.replace(tmp, shard)
-
-        write_csv(part, DOWNSTREAM_FIELDS, rows)
-        write_json(stats_part, stats.to_dict())
-        write_csv(dropped_part, DROPPED_FIELDS, dropped)
-        dropped_all.extend(dropped)
-
-        elapsed = time.time() - tile_started
         print(
-            f"[downstream] {index:02d}/{len(groups)} {tile}: "
-            f"{len(valid_points)} samples, {len(rows)} chips, "
-            f"{len(dropped)} dropped, {elapsed:.1f}s"
+            f"[{number:02d}/{len(groups)}] {tile}: "
+            f"{len(rows)} kept, {len(dropped)} dropped so far, "
+            f"{time.time() - tile_started:.1f}s",
+            flush=True,
         )
-
         del padded
         gc.collect()
 
-    shard_files = sorted((out / "shards").glob("*.npy"))
-    total_index = merge_csv_parts(
-        sorted((out / "parts").glob("[0-9][0-9][0-9]W_[0-9][0-9]S.csv")),
-        out / "index.csv",
-        DOWNSTREAM_FIELDS,
-    )
-    merge_csv_parts(
-        sorted((out / "parts").glob("*_dropped.csv")),
-        out / "dropped.csv",
-        DROPPED_FIELDS,
-    )
-    stats = merge_stats_parts(out / "parts", args)
-    stats["chips"] = total_index
-    stats["samples"] = total_index // args.chips_per_sample if total_index else 0
-    stats["dropped_samples"] = len(dropped_all)
-    write_json(out / "stats.json", stats)
+    if not chips:
+        raise SystemExit("no valid chips generated")
 
-    size_bytes = sum(path.stat().st_size for path in shard_files)
-    write_json(
-        out / "metadata.json",
-        {
-            "mode": "downstream",
-            "args": vars(args),
-            "samples": total_index // args.chips_per_sample if total_index else 0,
-            "chips": total_index,
-            "dropped_samples": len(dropped_all),
-            "shard_files": len(shard_files),
-            "shard_bytes": size_bytes,
-            "elapsed_seconds": time.time() - started,
-        },
-    )
+    chip_array = np.stack(chips, axis=0)
+    label_array = np.asarray(labels, dtype=np.uint8)
+    save_npy(out / "chips.npy", chip_array)
+    save_npy(out / "labels.npy", label_array)
+    write_csv(out / "index.csv", INDEX_FIELDS, rows)
+    write_csv(out / "dropped.csv", DROPPED_FIELDS, dropped)
+
+    positives = int(label_array.sum())
+    stats_dict = {
+        "bands": list(BANDS),
+        "dates": list(DATES),
+        "chip_size": args.chip_size,
+        "nodata": NODATA,
+        "dtype": "uint8",
+        "channel_order": ["band", "time", "height", "width"],
+        "label_pixel": [args.chip_size // 2, args.chip_size // 2],
+        "band_stats": stats.to_dict(),
+        "normalization": (
+            "Per-band mean/std over valid (non-255) chip pixels. Divide raw "
+            "uint8 values by 255 first, then subtract mean/255 and divide by "
+            "std/255."
+        ),
+    }
+    write_json(out / "stats.json", stats_dict)
+
+    metadata = {
+        "points_file": str(points_file),
+        "tiles_dir": str(tiles_dir),
+        "chip_size": args.chip_size,
+        "label_pixel": [args.chip_size // 2, args.chip_size // 2],
+        "max_invalid_frac": args.max_invalid_frac,
+        "limit_samples": args.limit_samples,
+        "samples_requested": len(points),
+        "samples_kept": int(label_array.size),
+        "samples_dropped": len(dropped),
+        "positive_class": POSITIVE_CLASS,
+        "positive": positives,
+        "negative": int(label_array.size - positives),
+        "chips_shape": list(chip_array.shape),
+        "chips_bytes": int(chip_array.nbytes),
+        "elapsed_seconds": time.time() - started,
+    }
+    write_json(out / "metadata.json", metadata)
+
     print(
-        f"[downstream] done: {total_index} chips, "
-        f"{len(dropped_all)} samples dropped, {len(shard_files)} shards, "
-        f"{size_bytes / 1e9:.1f} GB, {time.time() - started:.1f}s"
+        f"[done] {args.out}: {label_array.size} chips "
+        f"({positives} pasture / {label_array.size - positives} non-pasture), "
+        f"{len(dropped)} dropped, {chip_array.nbytes / 1e6:.1f} MB, "
+        f"{time.time() - started:.1f}s"
     )
 
 
@@ -787,46 +539,43 @@ def generate_downstream(args: argparse.Namespace) -> None:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Generate 224x224 chips for MAE pretraining and downstream fine-tuning."
+        description=(
+            "Generate 5x5 chips centred on the MapBiomas pasture validation "
+            "points, for central-pixel classification."
+        )
     )
-    subparsers = parser.add_subparsers(dest="command", required=True)
-
-    mae = subparsers.add_parser("mae", help="overlapping unlabeled chips")
-    mae.add_argument("--tiles-dir", default="data/tiles")
-    mae.add_argument("--tiles-file", default="data/goias_tiles.txt")
-    mae.add_argument("--out", default="data/chips/selfsupervised")
-    mae.add_argument("--chip-size", type=int, default=224)
-    mae.add_argument("--stride", type=int, default=168, help="168 = 25%% overlap")
-    mae.add_argument("--max-invalid-frac", type=float, default=0.5)
-    mae.add_argument("--limit-tiles", type=int, default=0)
-    mae.add_argument("--overwrite", action="store_true")
-
-    downstream = subparsers.add_parser(
-        "downstream", help="point-supervised chips with random label positions"
+    parser.add_argument(
+        "--points",
+        default="data/goias_pontos_validacao_pastagem_mapbiomas_col6.csv",
+        help="MapBiomas points CSV filtered to Goiás",
     )
-    downstream.add_argument(
-        "--points", default="data/goias_pontos_validacao_pastagem_mapbiomas_col6.csv"
+    parser.add_argument("--tiles-dir", default="data/tiles")
+    parser.add_argument("--out", default="data/chips/points")
+    parser.add_argument(
+        "--chip-size", type=int, default=5, help="spatial size (default 5)"
     )
-    downstream.add_argument("--tiles-dir", default="data/tiles")
-    downstream.add_argument("--out", default="data/chips/downstream")
-    downstream.add_argument("--chip-size", type=int, default=224)
-    downstream.add_argument("--chips-per-sample", type=int, default=4)
-    downstream.add_argument("--seed", type=int, default=42)
-    downstream.add_argument("--limit-samples", type=int, default=0)
-    downstream.add_argument("--overwrite", action="store_true")
-
+    parser.add_argument(
+        "--max-invalid-frac",
+        type=float,
+        default=1.0,
+        help=(
+            "drop chips whose NoData fraction exceeds this value (default 1.0: "
+            "keep every chip with a valid centre)"
+        ),
+    )
+    parser.add_argument(
+        "--limit-samples",
+        type=int,
+        default=0,
+        help="only use the first N points (0 = all)",
+    )
+    parser.add_argument("--overwrite", action="store_true")
     return parser
 
 
 def main() -> None:
-    parser = build_parser()
-    args = parser.parse_args()
-    if args.command == "mae":
-        generate_mae(args)
-    elif args.command == "downstream":
-        generate_downstream(args)
-    else:  # pragma: no cover - argparse enforces the choices
-        parser.error(f"unknown command {args.command!r}")
+    args = build_parser().parse_args()
+    generate(args)
 
 
 if __name__ == "__main__":

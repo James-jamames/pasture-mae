@@ -1,7 +1,7 @@
 [project]
 name = "pasture-mae"
 version = "0.1.0"
-description = "Pasture segmentation with a spatial-temporal masked autoencoder"
+description = "Pasture point classification with a spatial-temporal CNN"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
